@@ -1,0 +1,18 @@
+# Конфигурация openssl для самоподписанного сертификата офлайн-УЦ.
+# DN при необходимости переопределяется ключом -subj в ca-init.sh.
+
+[ req ]
+distinguished_name = req_dn
+prompt             = no
+default_md         = sha256
+
+[ req_dn ]
+CN = Offline Authorization CA
+O  = Offline Network
+
+# УЦ одного уровня: ключ подписывает токены и списки отзыва,
+# сертификаты другим ключам не выпускает (pathlen:0).
+[ v3_ca ]
+basicConstraints = critical, CA:TRUE, pathlen:0
+keyUsage = critical, digitalSignature, cRLSign
+subjectKeyIdentifier = hash
