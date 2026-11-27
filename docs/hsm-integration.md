@@ -138,3 +138,19 @@ openssl req -provider pkcs11 -provider default \
 
 Выпуск и отзыв токенов этой зависимостью не связаны: они идут через
 PyKCS11 напрямую.
+
+## 10. Ключ модели-получателя JWE
+
+Генерация на носителе (производственный путь, аналогично УЦ):
+
+```bash
+CA_PIN=<PIN> python model-keygen.py \
+    --pkcs11-lib /usr/lib/x86_64-linux-gnu/opensc-pkcs11.so \
+    --token-label MODEL-CA --key-label model-key --key-id 02
+```
+
+Публичный ключ экспортируется в `model-keys/model-key-pub.pem` (PEM/DER)
+и переносится на станцию выпуска; отпечаток SHA-256 печатается для
+ручной сверки. Расшифровка на хосте модели: `verify_token.py --model-key
+<модуль> --model-token-label MODEL-CA --model-key-label model-key`
+(PIN — переменная `MODEL_PIN`); стенд — `--model-pem <PEM 0600>`.

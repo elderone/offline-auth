@@ -1,23 +1,32 @@
 # -*- coding: utf-8 -*-
 """Проверка JWT-разрешения перед выполнением действия ИИ-агентом.
 
+Поддерживаются два входных формата (определяется автоматически):
+- JWT (3 части): обычная проверка;
+- JWE (5 частей, RSA-OAEP-256 + A256GCM): расшифровка приватным ключом
+  модели (--model-pem / --model-key), затем проверка внутреннего JWT.
+
 Порядок проверок (fail-closed):
-1. структура токена, alg строго RS256, typ JWT;
-2. подпись якорным публичным ключом локального УЦ;
-3. срок жизни (exp/nbf/iat) с допуском рассинхронизации часов;
-4. издатель (iss) и уникальный идентификатор (jti);
-5. локальный список отзыва (crl.jws): подпись, свежесть, отсутствие jti;
-6. цель и метод действия внутри заявленных 'tgt'/'mth';
-7. опциональный кэш одноразовых jti (--jti-cache): повторное использование
+1. формат: 3 части (JWT) или 5 (JWE), alg/enc/typ строго;
+2. для JWE — расшифровка (OAEP-unwrap + GCM-тег, единое сообщение об ошибке)
+   и, при --jti-cache, отказ при повторном использовании (CEK, IV);
+3. подпись внутреннего JWT якорным публичным ключом локального УЦ;
+4. срок жизни (exp/nbf/iat) с допуском рассинхронизации часов;
+5. издатель (iss) и уникальный идентификатор (jti);
+6. локальный список отзыва (crl.jws): подпись, свежесть, отсутствие jti;
+7. цель и метод действия внутри заявленных 'tgt'/'mth';
+8. опциональный кэш одноразовых jti (--jti-cache): повторное использование
    токена внутри его TTL отклоняется; --jti-cache-strict превращает
    недоступность кэша в явный отказ (код 1), без флага — ошибка
    конфигурации (код 2); действие блокируется в обоих случаях.
 
-Коды возврата: 0 — действие разрешено; 1 — запрещено; 2 — ошибка конфигурации.
+Коды возврата: 0 — действие разрешено; 1 — запрещено; 2 — ошибка
+конфигурации (нет ключа УЦ/CRL/модели, битый файл ключа).
 Итоговое решение печатается в stdout в формате JSON.
 
-Пример:
-  python verify_token.py --token permit.jwt --ca ca-pub.pem \
+Пример (JWE):
+  python verify_token.py --token permit.jwe --ca ca-pub.pem \
+      --model-pem model-priv.pem \
       --crl crl.jws --require-crl --target db.local --method POST \
       --jti-cache /var/lib/agent-auth/used-jti.sqlite --jti-cache-strict
 """
@@ -33,9 +42,11 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from jwe import JweError, jwe_decrypt, make_pem_unwrap
 from jwtutil import (ALG, CRL_TYP, ConfigError, TokenError, jwt_decode,
-                     load_public_key, normalize_method, normalize_target,
-                     numeric_date, rsa_verify)
+                     load_pkcs11_session, load_private_key, load_public_key,
+                     normalize_method, normalize_target, numeric_date,
+                     resolve_pin, rsa_verify)
 
 EXIT_ALLOW = 0
 EXIT_DENY = 1
@@ -106,6 +117,109 @@ def jti_cache_mark(path, jti: str, exp: float, now: float, skew: int) -> bool:
             conn.close()
 
 
+def jwe_iv_mark(path: str, cek_fp: str, iv: bytes) -> bool:
+    """Атомарно помечает пару (отпечаток CEK, IV); True — первая запись.
+
+    Дубль означает повторное использование CEK с тем же IV — отказ.
+    """
+    conn = None
+    try:
+        conn = sqlite3.connect(path, timeout=15)
+        conn.isolation_level = None
+        conn.execute("PRAGMA busy_timeout=15000")
+        # Журнал DELETE: кэш единственный на хосте агента; конкурентные
+        # вызовы сериализуются BEGIN IMMEDIATE + busy_timeout.
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS used_iv ("
+            "cek_fp TEXT NOT NULL, iv TEXT NOT NULL, "
+            "PRIMARY KEY (cek_fp, iv))"
+        )
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "INSERT INTO used_iv (cek_fp, iv) VALUES (?, ?)",
+            (cek_fp, iv.hex()),
+        )
+        conn.execute("COMMIT")
+        return True
+    except sqlite3.IntegrityError:
+        if conn is not None:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        return False
+    except sqlite3.Error as exc:
+        if conn is not None:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        raise ConfigError("кэш IV: {}".format(exc))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def make_pkcs11_unwrap(args):
+    """unwrap CEK через PKCS#11: CKM_RSA_PKCS_OAEP (SHA-256/MGF1-SHA256)."""
+    try:
+        import PyKCS11
+    except ImportError as exc:
+        raise ConfigError(
+            "PyKCS11 не установлен на хосте модели (pip install PyKCS11)"
+        ) from exc
+    try:
+        pin = resolve_pin(args.model_pin_env)
+        session, key = load_pkcs11_session(
+            args.model_key, slot=args.model_slot,
+            token_label=args.model_token_label,
+            key_label=args.model_key_label, key_id=args.model_key_id,
+            pin=pin,
+        )
+        params = PyKCS11.CK_RSA_PKCS_OAEP_PARAMS(
+            PyKCS11.CKM_SHA256, PyKCS11.CKG_MGF1_SHA256,
+            PyKCS11.CKZ_DATA_SPECIFIED, None)
+        mechanism = PyKCS11.Mechanism(PyKCS11.CKM_RSA_PKCS_OAEP, params)
+    except TokenError as exc:
+        raise ConfigError("ключ модели PKCS#11: {}".format(exc))
+
+    def unwrap(encrypted_key: bytes) -> bytes:
+        return bytes(session.decrypt(key, encrypted_key, mechanism))
+
+    return unwrap
+
+
+def unwrap_jwe(args, compact: str):
+    """Расшифровка JWE. Возвращает (jwt_str, None) или (None, verdict)."""
+    if not args.model_pem and not args.model_key:
+        raise ConfigError(
+            "вход является JWE: укажите --model-pem или --model-key"
+        )
+    if args.model_pem:
+        try:
+            priv = load_private_key(read_bytes(args.model_pem))
+        except TokenError as exc:
+            raise ConfigError(
+                "ключ модели некорректен: {}".format(exc))
+        unwrap = make_pem_unwrap(priv)
+    else:
+        unwrap = make_pkcs11_unwrap(args)
+    try:
+        inner, iv, cek_fp = jwe_decrypt(compact, unwrap)
+    except JweError as exc:
+        return None, {"decision": "deny", "reason": str(exc), "claims": {}}
+    if args.jti_cache:
+        marked = jwe_iv_mark(args.jti_cache, cek_fp, iv)
+        if not marked:
+            return None, {
+                "decision": "deny",
+                "reason": "JWE: повторное использование IV (CEK)",
+                "claims": {},
+            }
+    return inner, None
+
+
 def check_crl(crl_bytes: bytes, ca_pub, jti: str, max_age: int, skew: int):
     """Проверяет список отзыва; возвращает (ok, reason)."""
     try:
@@ -135,12 +249,9 @@ def check_crl(crl_bytes: bytes, ca_pub, jti: str, max_age: int, skew: int):
     return True, "ok"
 
 
-def check(args, ca_pub) -> dict:
-    token_bytes = read_bytes(args.token)
+def check(args, token_str: str, ca_pub) -> dict:
     try:
-        header, payload, sig, signing_input = jwt_decode(
-            token_bytes.decode("utf-8")
-        )
+        header, payload, sig, signing_input = jwt_decode(token_str)
     except (TokenError, UnicodeDecodeError) as exc:
         raise TokenError("токен: не разбирается ({})".format(exc))
 
@@ -224,9 +335,22 @@ def build_parser():
         description="Проверка JWT-разрешения офлайн-авторизации"
     )
     parser.add_argument("--token", required=True,
-                        help="файл токена ('-' — stdin)")
+                        help="файл токена ('-' — stdin): JWT или JWE")
     parser.add_argument("--ca", required=True,
                         help="публичный ключ УЦ: ca-pub.pem или ca-cert.pem (PEM/DER)")
+    parser.add_argument("--model-pem", metavar="FILE",
+                        help="приватный ключ модели для JWE (стенд/CI, PEM)")
+    parser.add_argument("--model-key", metavar="MODULE",
+                        help="модуль PKCS#11: приватный ключ модели на носителе")
+    parser.add_argument("--model-slot", type=int,
+                        help="номер слота PKCS#11 для ключа модели")
+    parser.add_argument("--model-token-label", default="MODEL-CA",
+                        help="метка токена модели (по умолчанию MODEL-CA)")
+    parser.add_argument("--model-key-label", default="model-key",
+                        help="метка ключа модели (по умолчанию model-key)")
+    parser.add_argument("--model-key-id", help="hex-идентификатор ключа модели")
+    parser.add_argument("--model-pin-env", default="MODEL_PIN",
+                        help="имя переменной окружения с PIN модели (MODEL_PIN)")
     parser.add_argument("--target", help="цель действия (IP/домен)")
     parser.add_argument("--method", help="метод действия")
     parser.add_argument("--crl", help="файл локального списка отзыва (crl.jws)")
@@ -249,6 +373,13 @@ def build_parser():
     return parser
 
 
+def emit(verdict: dict) -> int:
+    print(json.dumps(verdict, ensure_ascii=True, indent=2))
+    print("РЕШЕНИЕ: {} — {}".format(verdict["decision"], verdict["reason"]),
+          file=sys.stderr)
+    return EXIT_ALLOW if verdict["decision"] == "allow" else EXIT_DENY
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
@@ -261,16 +392,38 @@ def main(argv=None):
               file=sys.stderr)
         return EXIT_ERROR
     try:
-        verdict = check(args, ca_pub)
+        token_text = read_bytes(args.token).decode("utf-8").strip()
+    except ConfigError as exc:
+        print("ошибка конфигурации: {}".format(exc), file=sys.stderr)
+        return EXIT_ERROR
+    except UnicodeDecodeError:
+        return emit({"decision": "deny", "reason": "токен: не UTF-8",
+                     "claims": {}})
+
+    parts = token_text.split(".")
+    if len(parts) == 5:
+        try:
+            token_str, deny_verdict = unwrap_jwe(args, token_text)
+        except ConfigError as exc:
+            print("ошибка конфигурации: {}".format(exc), file=sys.stderr)
+            return EXIT_ERROR
+        if deny_verdict is not None:
+            return emit(deny_verdict)
+    elif len(parts) == 3:
+        token_str = token_text
+    else:
+        return emit({"decision": "deny",
+                     "reason": "токен: ожидается 3 части (JWT) или 5 (JWE)",
+                     "claims": {}})
+
+    try:
+        verdict = check(args, token_str, ca_pub)
     except ConfigError as exc:
         print("ошибка конфигурации: {}".format(exc), file=sys.stderr)
         return EXIT_ERROR
     except TokenError as exc:
         verdict = {"decision": "deny", "reason": str(exc), "claims": {}}
-    print(json.dumps(verdict, ensure_ascii=True, indent=2))
-    print("РЕШЕНИЕ: {} — {}".format(verdict["decision"], verdict["reason"]),
-          file=sys.stderr)
-    return EXIT_ALLOW if verdict["decision"] == "allow" else EXIT_DENY
+    return emit(verdict)
 
 
 if __name__ == "__main__":

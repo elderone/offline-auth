@@ -1,14 +1,20 @@
 # -*- coding: utf-8 -*-
-"""Выпуск токена офлайн-авторизации (JWT RS256).
+"""Выпуск токена офлайн-авторизации (JWT RS256), опционально в JWE.
 
 Токен содержит перечень целей (IP/домены), допустимые методы и срок жизни.
 Подпись выполняется приватным ключом локального УЦ на аппаратном носителе
 через PKCS#11 (режим по умолчанию). Режим --pem использует программный
 PEM-ключ и предназначен только для стенда и CI.
 
+Конфиденциальность: с флагом --recipient-key подписанный JWT дополнительно
+оборачивается в JWE (RSA-OAEP-256 + A256GCM) под публичный ключ
+модели-получателя; содержимое читает только эта модель. Флаг --plain
+(только вместе с --recipient-key) отключает обёртку.
+
 Пример (HSM):
   CA_PIN=... python issue_token.py --pkcs11-lib /usr/lib/opensc-pkcs11.so \
-      --tgt db.local,10.0.0.5 --mth GET,POST --sub agent-01 --out permit.jwt
+      --tgt db.local,10.0.0.5 --mth GET,POST --sub agent-01 \
+      --recipient-key model-pub.pem --out permit.jwe
 
 Пример (стенд):
   python issue_token.py --pem test-ca-pkcs1.pem \
@@ -27,8 +33,9 @@ import uuid
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from jwtutil import (ALG, TokenError, jwt_encode, load_pkcs11_signer,
-                     load_private_key, normalize_method, normalize_target,
-                     resolve_pin, rsa_sign)
+                     load_private_key, load_public_key, normalize_method,
+                     normalize_target, resolve_pin, rsa_sign)
+from jwe import jwe_encrypt
 
 DEFAULT_TTL = 600
 MAX_TTL = 3600
@@ -58,6 +65,10 @@ def build_parser():
     parser.add_argument("--ttl", type=int, default=DEFAULT_TTL,
                         help="время жизни, сек (по умолчанию {})".format(DEFAULT_TTL))
     parser.add_argument("--iss", default=ISSUER, help="издатель токена")
+    parser.add_argument("--recipient-key", metavar="FILE",
+                        help="публичный ключ модели (PEM/DER): обернуть JWT в JWE")
+    parser.add_argument("--plain", action="store_true",
+                        help="не оборачивать в JWE (только с --recipient-key)")
     parser.add_argument("--out", help="файл результата (по умолчанию stdout)")
 
     group = parser.add_mutually_exclusive_group()
@@ -123,6 +134,26 @@ def main(argv=None):
         "mth": methods,
     }
     token = jwt_encode({"alg": ALG, "typ": "JWT"}, claims, signer)
+    wrapped = False
+    if args.recipient_key:
+        if not args.plain:
+            try:
+                with open(args.recipient_key, "rb") as handle:
+                    recipient_pub = load_public_key(handle.read())
+            except OSError as exc:
+                print("ошибка: файл ключа получателя не читается: {}".format(
+                    exc), file=sys.stderr)
+                return 2
+            except TokenError as exc:
+                print("ошибка: ключ получателя некорректен: {}".format(
+                    exc), file=sys.stderr)
+                return 2
+            token = jwe_encrypt(token, recipient_pub)
+            wrapped = True
+    elif args.plain:
+        print("ошибка: --plain имеет смысл только вместе с --recipient-key",
+              file=sys.stderr)
+        return 2
     if args.out:
         with open(args.out, "w", encoding="ascii", newline="\n") as handle:
             handle.write(token + "\n")
@@ -131,6 +162,7 @@ def main(argv=None):
     print(json.dumps({
         "event": "issue", "jti": claims["jti"], "sub": claims["sub"],
         "tgt": targets, "mth": methods, "ttl": args.ttl, "iat": now,
+        "jwe": wrapped,
     }), file=sys.stderr)
     return 0
 

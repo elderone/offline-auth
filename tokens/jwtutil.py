@@ -24,6 +24,7 @@ import re
 import secrets
 import sys
 import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 ALG = "RS256"
 CRL_TYP = "CRL"
@@ -52,7 +53,7 @@ def b64u_decode(part: str) -> bytes:
     return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
 
 
-def canonical(obj) -> bytes:
+def canonical(obj: Any) -> bytes:
     return json.dumps(
         obj, separators=(",", ":"), sort_keys=True, ensure_ascii=False
     ).encode("utf-8")
@@ -60,7 +61,7 @@ def canonical(obj) -> bytes:
 
 # --- DER ---
 
-def _read_tlv(buf: bytes, pos: int):
+def _read_tlv(buf: bytes, pos: int) -> Tuple[int, bytes, bytes, int]:
     """Читает один TLV-элемент DER. Возвращает (tag, value, tlv, end)."""
     start = pos
     if pos >= len(buf):
@@ -87,7 +88,7 @@ def _read_tlv(buf: bytes, pos: int):
     return tag, bytes(buf[pos:end]), bytes(buf[start:end]), end
 
 
-def _read_single(buf: bytes):
+def _read_single(buf: bytes) -> Tuple[int, bytes, bytes]:
     """Разбирает буфер ровно из одного TLV-элемента; лишние байты запрещены."""
     tag, value, tlv, end = _read_tlv(buf, 0)
     if end != len(buf):
@@ -95,7 +96,7 @@ def _read_single(buf: bytes):
     return tag, value, tlv
 
 
-def _children(data: bytes):
+def _children(data: bytes) -> List[Tuple[int, bytes, bytes]]:
     """Разбирает содержимое SEQUENCE на список (tag, value, tlv)."""
     out = []
     pos = 0
@@ -111,9 +112,67 @@ def _der_int(value: bytes) -> int:
     return int.from_bytes(value, "big")
 
 
+# --- DER-кодирование (генерация ключей, тестовые фикстуры) ---
+
+def der_encode_length(length: int) -> bytes:
+    if length < 0x80:
+        return bytes([length])
+    raw = length.to_bytes((length.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(raw)]) + raw
+
+
+def der_encode_int(value: int) -> bytes:
+    if value < 0:
+        raise TokenError("DER: отрицательный INTEGER не поддерживается")
+    body = value.to_bytes(max(1, (value.bit_length() + 7) // 8), "big")
+    if body[0] & 0x80:
+        body = b"\x00" + body
+    return bytes([0x02]) + der_encode_length(len(body)) + body
+
+
+def der_encode_sequence(*parts: bytes) -> bytes:
+    body = b"".join(parts)
+    return bytes([0x30]) + der_encode_length(len(body)) + body
+
+
+def der_encode_octet_string(payload: bytes) -> bytes:
+    return bytes([0x04]) + der_encode_length(len(payload)) + payload
+
+
+def der_encode_bit_string(payload: bytes) -> bytes:
+    body = b"\x00" + payload
+    return bytes([0x03]) + der_encode_length(len(body)) + body
+
+
+def pem_wrap(label: str, der: bytes) -> str:
+    b64 = base64.b64encode(der).decode("ascii")
+    lines = [b64[i:i + 64] for i in range(0, len(b64), 64)]
+    return "-----BEGIN {}-----\n{}\n-----END {}-----\n".format(
+        label, "\n".join(lines), label)
+
+
+def spki_der(n: int, e: int) -> bytes:
+    """SubjectPublicKeyInfo для RSA-ключа."""
+    alg = bytes.fromhex("06092a864886f70d010101") + bytes.fromhex("0500")
+    return der_encode_sequence(
+        der_encode_sequence(alg),
+        der_encode_bit_string(
+            der_encode_sequence(der_encode_int(n), der_encode_int(e))),
+    )
+
+
+def pkcs1_private_der(n: int, e: int, d: int, p: int, q: int,
+                      dp: int, dq: int, qinv: int) -> bytes:
+    return der_encode_sequence(
+        der_encode_int(0), der_encode_int(n), der_encode_int(e),
+        der_encode_int(d), der_encode_int(p), der_encode_int(q),
+        der_encode_int(dp), der_encode_int(dq), der_encode_int(qinv),
+    )
+
+
 # --- публичные ключи ---
 
-def _pub_from_pkcs1_der(der: bytes):
+def _pub_from_pkcs1_der(der: bytes) -> Tuple[int, int]:
     tag, body, _ = _read_single(der)
     if tag != 0x30:
         raise TokenError("RSAPublicKey: ожидается SEQUENCE")
@@ -127,7 +186,7 @@ def _pub_from_pkcs1_der(der: bytes):
     return n, e
 
 
-def _pub_from_spki_der(der: bytes):
+def _pub_from_spki_der(der: bytes) -> Tuple[int, int]:
     tag, body, _ = _read_single(der)
     if tag != 0x30:
         raise TokenError("SubjectPublicKeyInfo: ожидается SEQUENCE")
@@ -143,7 +202,7 @@ def _pub_from_spki_der(der: bytes):
     return _pub_from_pkcs1_der(bit[1:])
 
 
-def _pub_from_cert_der(der: bytes):
+def _pub_from_cert_der(der: bytes) -> Tuple[int, int]:
     tag, body, _ = _read_single(der)
     if tag != 0x30:
         raise TokenError("сертификат: ожидается SEQUENCE")
@@ -166,7 +225,7 @@ _PEM_RE = re.compile(
 )
 
 
-def _pem_blocks(source: bytes):
+def _pem_blocks(source: bytes) -> List[Tuple[str, bytes]]:
     out = []
     for match in _PEM_RE.finditer(source):
         label = match.group(1).decode("ascii")
@@ -178,7 +237,7 @@ def _pem_blocks(source: bytes):
     return out
 
 
-def load_public_key(source: bytes):
+def load_public_key(source: bytes) -> Tuple[int, int]:
     """Извлекает (n, e) из PEM/DER: сертификат X.509, SPKI или PKCS#1."""
     blocks = _pem_blocks(source)
     if blocks:
@@ -202,7 +261,7 @@ def load_public_key(source: bytes):
 
 # --- приватные ключи (только для режима стенда/CI --pem) ---
 
-def _priv_from_pkcs1_der(der: bytes):
+def _priv_from_pkcs1_der(der: bytes) -> Tuple[int, int, int]:
     tag, body, _ = _read_single(der)
     if tag != 0x30:
         raise TokenError("RSAPrivateKey: ожидается SEQUENCE")
@@ -218,7 +277,7 @@ def _priv_from_pkcs1_der(der: bytes):
     return n, e, d
 
 
-def _priv_from_pkcs8_der(der: bytes):
+def _priv_from_pkcs8_der(der: bytes) -> Tuple[int, int, int]:
     tag, body, _ = _read_single(der)
     if tag != 0x30:
         raise TokenError("PKCS#8: ожидается SEQUENCE")
@@ -231,7 +290,7 @@ def _priv_from_pkcs8_der(der: bytes):
     return _priv_from_pkcs1_der(kids[2][1])
 
 
-def load_private_key(source: bytes):
+def load_private_key(source: bytes) -> Tuple[int, int, int]:
     """Извлекает (n, e, d) из PEM: 'RSA PRIVATE KEY' (PKCS#1) или 'PRIVATE KEY' (PKCS#8)."""
     blocks = _pem_blocks(source)
     if blocks:
@@ -260,24 +319,31 @@ def _emsa_pkcs1_v15_sha256(msg: bytes, k: int) -> bytes:
     return b"\x00\x01" + b"\xff" * (k - len(t) - 3) + b"\x00" + t
 
 
-def rsa_sign(priv, msg: bytes) -> bytes:
+def _rsa_private_op(priv: Tuple[int, int, int], m: int) -> int:
+    """Приватная RSA-операция с blinding (m^d mod n)."""
     n, _, d = priv
+    if not 0 <= m < n:
+        raise TokenError("некорректный приватный ключ")
+    r = secrets.randbelow(n - 3) + 2
+    while math.gcd(r, n) != 1:
+        r = secrets.randbelow(n - 3) + 2
+    blinded = (m * pow(r, priv[1], n)) % n
+    sig_blinded = pow(blinded, d, n)
+    return (sig_blinded * pow(r, -1, n)) % n
+
+
+def rsa_sign(priv: Tuple[int, int, int], msg: bytes) -> bytes:
+    n, _, _ = priv
     k = (n.bit_length() + 7) // 8
     m = int.from_bytes(_emsa_pkcs1_v15_sha256(msg, k), "big")
     if m >= n:
         raise TokenError("некорректный приватный ключ")
     # Blinding: скрывает m от атак по времени на модульное возведение
     # в степень (актуально для программного режима --pem).
-    r = secrets.randbelow(n - 3) + 2
-    while math.gcd(r, n) != 1:
-        r = secrets.randbelow(n - 3) + 2
-    blinded = (m * pow(r, priv[1], n)) % n
-    sig_blinded = pow(blinded, d, n)
-    s = (sig_blinded * pow(r, -1, n)) % n
-    return s.to_bytes(k, "big")
+    return _rsa_private_op(priv, m).to_bytes(k, "big")
 
 
-def rsa_verify(pub, msg: bytes, sig: bytes) -> bool:
+def rsa_verify(pub: Tuple[int, int], msg: bytes, sig: bytes) -> bool:
     n, e = pub
     k = (n.bit_length() + 7) // 8
     if len(sig) != k:
@@ -292,7 +358,8 @@ def rsa_verify(pub, msg: bytes, sig: bytes) -> bool:
 
 # --- PKCS#11 (подпись на аппаратном носителе) ---
 
-def resolve_pin(pin_env=None, pin_file=None, prompt: str = "PIN токена: ") -> str:
+def resolve_pin(pin_env: Optional[str] = None,
+                pin_file: Optional[str] = None, prompt: str = "PIN токена: ") -> str:
     """PIN: файл (--pin-file, права 0600) > переменная окружения > ввод без эха."""
     if pin_file:
         if hasattr(os, "geteuid"):
@@ -317,15 +384,17 @@ def resolve_pin(pin_env=None, pin_file=None, prompt: str = "PIN токена: ")
     return pin
 
 
-def load_pkcs11_signer(lib_path, slot=None, token_label=None,
-                       key_label=None, key_id=None, pin=None):
-    """Возвращает callable(data: bytes) -> подпись RS256.
+def load_pkcs11_session(lib_path: str, slot: Optional[int] = None,
+                        token_label: Optional[str] = None,
+                        key_label: Optional[str] = None,
+                        key_id: Optional[str] = None,
+                        pin: Optional[str] = None) -> Tuple[Any, Any]:
+    """Открывает сессию PKCS#11 и находит приватный ключ.
 
-    Ключ остаётся на носителе: операция CKM_SHA256_RSA_PKCS выполняется
-    внутри токена, приватный ключ не читается.
+    Возвращает (session, приватный_ключ). Ключ остаётся на носителе.
     """
     try:
-        import PyKCS11
+        import PyKCS11  # type: ignore[import-not-found]
     except ImportError as exc:
         raise TokenError(
             "PyKCS11 не установлен; для станции выпуска: pip install PyKCS11"
@@ -365,17 +434,36 @@ def load_pkcs11_signer(lib_path, slot=None, token_label=None,
         raise TokenError(
             "PKCS#11: приватный ключ не найден (label={!r})".format(key_label)
         )
+    return session, keys[0]
+
+
+def load_pkcs11_signer(lib_path: str, slot: Optional[int] = None,
+                       token_label: Optional[str] = None,
+                       key_label: Optional[str] = None,
+                       key_id: Optional[str] = None,
+                       pin: Optional[str] = None) -> Callable[[bytes], bytes]:
+    """Возвращает callable(data: bytes) -> подпись RS256.
+
+    Операция CKM_SHA256_RSA_PKCS выполняется внутри токена, приватный
+    ключ не читается.
+    """
+    import PyKCS11
+    session, key = load_pkcs11_session(
+        lib_path, slot=slot, token_label=token_label,
+        key_label=key_label, key_id=key_id, pin=pin,
+    )
     mechanism = PyKCS11.Mechanism(PyKCS11.CKM_SHA256_RSA_PKCS, None)
 
     def signer(data: bytes) -> bytes:
-        return bytes(session.sign(keys[0], data, mechanism))
+        return bytes(session.sign(key, data, mechanism))
 
     return signer
 
 
 # --- JWT (compact JWS) ---
 
-def jwt_encode(header: dict, payload: dict, signer) -> str:
+def jwt_encode(header: Dict[str, Any], payload: Dict[str, Any],
+               signer: Callable[[bytes], bytes]) -> str:
     signing_input = "{}.{}".format(
         b64u_encode(canonical(header)), b64u_encode(canonical(payload))
     ).encode("ascii")
@@ -385,7 +473,8 @@ def jwt_encode(header: dict, payload: dict, signer) -> str:
     )
 
 
-def jwt_decode(token: str):
+def jwt_decode(token: str) -> Tuple[Dict[str, Any], Dict[str, Any],
+                                bytes, bytes]:
     """Возвращает (header, payload, sig, signing_input)."""
     parts = token.strip().split(".")
     if len(parts) != 3:
@@ -414,7 +503,7 @@ def normalize_method(value: str) -> str:
 
 # --- контроль NumericDate ---
 
-def numeric_date(payload: dict, claim: str):
+def numeric_date(payload: Dict[str, Any], claim: str) -> Optional[float]:
     value = payload.get(claim)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
