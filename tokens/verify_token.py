@@ -7,14 +7,17 @@
 3. срок жизни (exp/nbf/iat) с допуском рассинхронизации часов;
 4. издатель (iss) и уникальный идентификатор (jti);
 5. локальный список отзыва (crl.jws): подпись, свежесть, отсутствие jti;
-6. цель и метод действия внутри заявленных 'tgt'/'mth'.
+6. цель и метод действия внутри заявленных 'tgt'/'mth';
+7. опциональный кэш одноразовых jti (--jti-cache): повторное использование
+   токена внутри его TTL отклоняется.
 
 Коды возврата: 0 — действие разрешено; 1 — запрещено; 2 — ошибка конфигурации.
 Итоговое решение печатается в stdout в формате JSON.
 
 Пример:
   python verify_token.py --token permit.jwt --ca ca-pub.pem \
-      --crl crl.jws --require-crl --target db.local --method POST
+      --crl crl.jws --require-crl --target db.local --method POST \
+      --jti-cache /var/lib/agent-auth/used-jti.sqlite
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 import time
 
@@ -53,6 +57,49 @@ def check_string_list(payload: dict, claim: str):
     if any(not isinstance(item, str) or not item for item in value):
         return None
     return value
+
+
+def jti_cache_mark(path, jti: str, exp: float, now: float, skew: int) -> bool:
+    """Атомарно помечает jti использованным; True — первая запись.
+
+    Однократная успешная авторизация расходует токен. Протухшие записи
+    (exp < now - skew) удаляются в той же транзакции.
+    """
+    conn = None
+    try:
+        conn = sqlite3.connect(path, timeout=15)
+        conn.isolation_level = None
+        conn.execute("PRAGMA busy_timeout=15000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS used_jti ("
+            "jti TEXT PRIMARY KEY, exp REAL NOT NULL, used_at REAL NOT NULL)"
+        )
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM used_jti WHERE exp < ?", (now - skew,))
+        conn.execute(
+            "INSERT INTO used_jti (jti, exp, used_at) VALUES (?, ?, ?)",
+            (jti, exp, now),
+        )
+        conn.execute("COMMIT")
+        return True
+    except sqlite3.IntegrityError:
+        if conn is not None:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        return False
+    except sqlite3.Error as exc:
+        if conn is not None:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        raise ConfigError("кэш jti: {}".format(exc))
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def check_crl(crl_bytes: bytes, ca_pub, jti: str, max_age: int, skew: int):
@@ -150,6 +197,11 @@ def check(args, ca_pub) -> dict:
         ):
             return deny("метод не входит в разрешённые")
 
+    if args.jti_cache:
+        marked = jti_cache_mark(args.jti_cache, jti, exp, now, args.skew)
+        if not marked:
+            return deny("токен уже использован (jti в кэше повторов)")
+
     return {
         "decision": "allow",
         "reason": "ok",
@@ -171,6 +223,9 @@ def build_parser():
     parser.add_argument("--crl", help="файл локального списка отзыва (crl.jws)")
     parser.add_argument("--require-crl", action="store_true",
                         help="отказ, если список отзыва не задан")
+    parser.add_argument("--jti-cache", metavar="SQLITE",
+                        help="кэш одноразовых jti: повторное использование "
+                             "токена внутри TTL отклоняется")
     parser.add_argument("--max-crl-age", type=int, default=86400,
                         help="максимальный возраст списка отзыва, сек (86400)")
     parser.add_argument("--skew", type=int, default=60,

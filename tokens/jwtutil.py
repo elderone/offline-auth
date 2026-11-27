@@ -18,8 +18,10 @@ import binascii
 import getpass
 import hashlib
 import json
+import math
 import os
 import re
+import secrets
 import time
 
 ALG = "RS256"
@@ -82,6 +84,14 @@ def _read_tlv(buf: bytes, pos: int):
     return tag, bytes(buf[pos:end]), bytes(buf[start:end]), end
 
 
+def _read_single(buf: bytes):
+    """Разбирает буфер ровно из одного TLV-элемента; лишние байты запрещены."""
+    tag, value, tlv, end = _read_tlv(buf, 0)
+    if end != len(buf):
+        raise TokenError("DER: лишние данные после элемента")
+    return tag, value, tlv
+
+
 def _children(data: bytes):
     """Разбирает содержимое SEQUENCE на список (tag, value, tlv)."""
     out = []
@@ -101,12 +111,12 @@ def _der_int(value: bytes) -> int:
 # --- публичные ключи ---
 
 def _pub_from_pkcs1_der(der: bytes):
-    tag, body, _, _ = _read_tlv(der, 0)
+    tag, body, _ = _read_single(der)
     if tag != 0x30:
         raise TokenError("RSAPublicKey: ожидается SEQUENCE")
     ints = _children(body)
-    if len(ints) < 2 or ints[0][0] != 0x02 or ints[1][0] != 0x02:
-        raise TokenError("RSAPublicKey: ожидаются INTEGER")
+    if len(ints) != 2 or ints[0][0] != 0x02 or ints[1][0] != 0x02:
+        raise TokenError("RSAPublicKey: ожидаются ровно 2 INTEGER")
     n = _der_int(ints[0][1])
     e = _der_int(ints[1][1])
     if n.bit_length() < 1024 or e < 3:
@@ -115,11 +125,11 @@ def _pub_from_pkcs1_der(der: bytes):
 
 
 def _pub_from_spki_der(der: bytes):
-    tag, body, _, _ = _read_tlv(der, 0)
+    tag, body, _ = _read_single(der)
     if tag != 0x30:
         raise TokenError("SubjectPublicKeyInfo: ожидается SEQUENCE")
     kids = _children(body)
-    if len(kids) < 2 or kids[0][0] != 0x30 or kids[1][0] != 0x03:
+    if len(kids) != 2 or kids[0][0] != 0x30 or kids[1][0] != 0x03:
         raise TokenError("SubjectPublicKeyInfo: структура")
     alg = _children(kids[0][1])
     if not alg or alg[0][0] != 0x06 or alg[0][2] != OID_RSA_ENCRYPTION:
@@ -131,11 +141,11 @@ def _pub_from_spki_der(der: bytes):
 
 
 def _pub_from_cert_der(der: bytes):
-    tag, body, _, _ = _read_tlv(der, 0)
+    tag, body, _ = _read_single(der)
     if tag != 0x30:
         raise TokenError("сертификат: ожидается SEQUENCE")
     kids = _children(body)
-    if len(kids) < 3 or kids[1][0] != 0x30 or kids[2][0] != 0x03:
+    if len(kids) != 3 or kids[1][0] != 0x30 or kids[2][0] != 0x03:
         raise TokenError("сертификат: структура")
     tbs = _children(kids[0][1])
     start = 6 if (tbs and tbs[0][0] == 0xA0) else 5
@@ -190,12 +200,12 @@ def load_public_key(source: bytes):
 # --- приватные ключи (только для режима стенда/CI --pem) ---
 
 def _priv_from_pkcs1_der(der: bytes):
-    tag, body, _, _ = _read_tlv(der, 0)
+    tag, body, _ = _read_single(der)
     if tag != 0x30:
         raise TokenError("RSAPrivateKey: ожидается SEQUENCE")
     ints = _children(body)
-    if len(ints) < 9 or any(t != 0x02 for t, _, _ in ints[:9]):
-        raise TokenError("RSAPrivateKey: структура")
+    if len(ints) != 9 or any(t != 0x02 for t, _, _ in ints[:9]):
+        raise TokenError("RSAPrivateKey: структура (ожидается версия 1, 9 INTEGER)")
     values = [_der_int(v) for _, v, _ in ints[:9]]
     if values[0] not in (0, 1):
         raise TokenError("RSAPrivateKey: версия не поддерживается")
@@ -206,11 +216,11 @@ def _priv_from_pkcs1_der(der: bytes):
 
 
 def _priv_from_pkcs8_der(der: bytes):
-    tag, body, _, _ = _read_tlv(der, 0)
+    tag, body, _ = _read_single(der)
     if tag != 0x30:
         raise TokenError("PKCS#8: ожидается SEQUENCE")
     kids = _children(body)
-    if len(kids) < 3 or kids[0][0] != 0x02 or kids[2][0] != 0x04:
+    if len(kids) != 3 or kids[0][0] != 0x02 or kids[2][0] != 0x04:
         raise TokenError("PKCS#8: структура")
     alg = _children(kids[1][1])
     if not alg or alg[0][0] != 0x06 or alg[0][2] != OID_RSA_ENCRYPTION:
@@ -253,7 +263,14 @@ def rsa_sign(priv, msg: bytes) -> bytes:
     m = int.from_bytes(_emsa_pkcs1_v15_sha256(msg, k), "big")
     if m >= n:
         raise TokenError("некорректный приватный ключ")
-    s = pow(m, d, n)
+    # Blinding: скрывает m от атак по времени на модульное возведение
+    # в степень (актуально для программного режима --pem).
+    r = secrets.randbelow(n - 3) + 2
+    while math.gcd(r, n) != 1:
+        r = secrets.randbelow(n - 3) + 2
+    blinded = (m * pow(r, priv[1], n)) % n
+    sig_blinded = pow(blinded, d, n)
+    s = (sig_blinded * pow(r, -1, n)) % n
     return s.to_bytes(k, "big")
 
 
@@ -272,14 +289,27 @@ def rsa_verify(pub, msg: bytes, sig: bytes) -> bool:
 
 # --- PKCS#11 (подпись на аппаратном носителе) ---
 
-def resolve_pin(pin_env: str, prompt: str = "PIN токена: ") -> str:
-    pin = os.environ.get(pin_env, "")
-    if pin:
-        return pin
+def resolve_pin(pin_env=None, pin_file=None, prompt: str = "PIN токена: ") -> str:
+    """PIN: файл (--pin-file, права 0600) > переменная окружения > ввод без эха."""
+    if pin_file:
+        if hasattr(os, "geteuid"):
+            mode = os.stat(pin_file).st_mode & 0o777
+            if mode & 0o077:
+                raise TokenError(
+                    "файл PIN доступен другим пользователям (нужны права 0600)"
+                )
+        with open(pin_file, "r", encoding="utf-8") as handle:
+            pin = handle.read().strip()
+        if pin:
+            return pin
+    if pin_env:
+        pin = os.environ.get(pin_env, "")
+        if pin:
+            return pin
     pin = getpass.getpass(prompt)
     if not pin:
         raise TokenError(
-            "PIN не задан: переменная {} или интерактивный ввод".format(pin_env)
+            "PIN не задан: файл, переменная окружения или интерактивный ввод"
         )
     return pin
 

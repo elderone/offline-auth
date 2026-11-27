@@ -75,6 +75,8 @@ def build_parser():
     parser.add_argument("--key-id", help="hex-идентификатор ключа")
     parser.add_argument("--pin-env", default="CA_PIN",
                         help="имя переменной окружения с PIN (по умолчанию CA_PIN)")
+    parser.add_argument("--pin-file", metavar="FILE",
+                        help="файл с PIN (права 0600); приоритетнее переменной")
     return parser
 
 
@@ -85,7 +87,7 @@ def make_signer(args):
         return lambda data: rsa_sign(priv, data)
     if not args.pkcs11_lib:
         raise TokenError("укажите --pkcs11-lib или переменную PKCS11_MODULE")
-    pin = resolve_pin(args.pin_env)
+    pin = resolve_pin(args.pin_env, args.pin_file)
     return load_pkcs11_signer(
         args.pkcs11_lib, slot=args.slot, token_label=args.token_label,
         key_label=args.key_label, key_id=args.key_id, pin=pin,
