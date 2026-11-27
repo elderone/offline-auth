@@ -9,7 +9,9 @@
 5. локальный список отзыва (crl.jws): подпись, свежесть, отсутствие jti;
 6. цель и метод действия внутри заявленных 'tgt'/'mth';
 7. опциональный кэш одноразовых jti (--jti-cache): повторное использование
-   токена внутри его TTL отклоняется.
+   токена внутри его TTL отклоняется; --jti-cache-strict превращает
+   недоступность кэша в явный отказ (код 1), без флага — ошибка
+   конфигурации (код 2); действие блокируется в обоих случаях.
 
 Коды возврата: 0 — действие разрешено; 1 — запрещено; 2 — ошибка конфигурации.
 Итоговое решение печатается в stdout в формате JSON.
@@ -17,7 +19,7 @@
 Пример:
   python verify_token.py --token permit.jwt --ca ca-pub.pem \
       --crl crl.jws --require-crl --target db.local --method POST \
-      --jti-cache /var/lib/agent-auth/used-jti.sqlite
+      --jti-cache /var/lib/agent-auth/used-jti.sqlite --jti-cache-strict
 """
 
 from __future__ import annotations
@@ -70,7 +72,9 @@ def jti_cache_mark(path, jti: str, exp: float, now: float, skew: int) -> bool:
         conn = sqlite3.connect(path, timeout=15)
         conn.isolation_level = None
         conn.execute("PRAGMA busy_timeout=15000")
-        conn.execute("PRAGMA journal_mode=WAL")
+        # Журнал DELETE: кэш единственный на хосте агента; конкурентные
+        # вызовы сериализуются BEGIN IMMEDIATE + busy_timeout.
+        conn.execute("PRAGMA journal_mode=DELETE")
         conn.execute(
             "CREATE TABLE IF NOT EXISTS used_jti ("
             "jti TEXT PRIMARY KEY, exp REAL NOT NULL, used_at REAL NOT NULL)"
@@ -198,7 +202,12 @@ def check(args, ca_pub) -> dict:
             return deny("метод не входит в разрешённые")
 
     if args.jti_cache:
-        marked = jti_cache_mark(args.jti_cache, jti, exp, now, args.skew)
+        try:
+            marked = jti_cache_mark(args.jti_cache, jti, exp, now, args.skew)
+        except ConfigError as exc:
+            if args.jti_cache_strict:
+                return deny("кэш jti недоступен (strict): {}".format(exc))
+            raise
         if not marked:
             return deny("токен уже использован (jti в кэше повторов)")
 
@@ -226,6 +235,9 @@ def build_parser():
     parser.add_argument("--jti-cache", metavar="SQLITE",
                         help="кэш одноразовых jti: повторное использование "
                              "токена внутри TTL отклоняется")
+    parser.add_argument("--jti-cache-strict", action="store_true",
+                        help="недоступность кэша jti — явный отказ (код 1), "
+                             "а не ошибка конфигурации (код 2)")
     parser.add_argument("--max-crl-age", type=int, default=86400,
                         help="максимальный возраст списка отзыва, сек (86400)")
     parser.add_argument("--skew", type=int, default=60,

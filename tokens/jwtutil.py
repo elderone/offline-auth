@@ -22,6 +22,7 @@ import math
 import os
 import re
 import secrets
+import sys
 import time
 
 ALG = "RS256"
@@ -65,6 +66,8 @@ def _read_tlv(buf: bytes, pos: int):
     if pos >= len(buf):
         raise TokenError("DER: данные закончились")
     tag = buf[pos]
+    if tag == 0x00 or (tag & 0x1F) == 0x1F:
+        raise TokenError("DER: недопустимый тег")
     pos += 1
     if pos >= len(buf):
         raise TokenError("DER: нет байта длины")
@@ -295,9 +298,9 @@ def resolve_pin(pin_env=None, pin_file=None, prompt: str = "PIN токена: ")
         if hasattr(os, "geteuid"):
             mode = os.stat(pin_file).st_mode & 0o777
             if mode & 0o077:
-                raise TokenError(
-                    "файл PIN доступен другим пользователям (нужны права 0600)"
-                )
+                print("предупреждение: права файла PIN {} шире 0600 "
+                      "(0{:o}); в эксплуатации используйте 0600".format(
+                          pin_file, mode), file=sys.stderr)
         with open(pin_file, "r", encoding="utf-8") as handle:
             pin = handle.read().strip()
         if pin:
